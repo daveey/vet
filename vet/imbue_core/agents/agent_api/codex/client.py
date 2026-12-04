@@ -2,6 +2,7 @@ import json
 import shutil
 from contextlib import contextmanager
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Generator
 from typing import Iterator
 from typing import Self
@@ -12,8 +13,10 @@ from vet.imbue_core.agents.agent_api.client import RealAgentClient
 from vet.imbue_core.agents.agent_api.codex.data_types import CodexOptions
 from vet.imbue_core.agents.agent_api.codex.message_parser import parse_codex_event
 from vet.imbue_core.agents.agent_api.data_types import AgentMessage
+from vet.imbue_core.agents.agent_api.data_types import AgentResultMessage
 from vet.imbue_core.agents.agent_api.data_types import AgentSystemMessage
 from vet.imbue_core.agents.agent_api.errors import AgentCLINotFoundError
+from vet.imbue_core.agents.agent_api.errors import AgentProcessError
 from vet.imbue_core.agents.agent_api.transport import AgentSubprocessCLITransport
 from vet.imbue_core.agents.agent_api.transport import AgentSubprocessCLITransportOptions
 
@@ -46,27 +49,53 @@ class CodexClient(RealAgentClient[CodexOptions]):
             # Inject the current session id into the options before building the command
             options = self._options.model_copy(update={"resume_session_id": self._session_id})
         cmd = self._build_cli_cmd(options)
-        with AgentSubprocessCLITransport.build(
-            AgentSubprocessCLITransportOptions(cmd=[*cmd, "-"], cwd=options.cwd)
-        ) as transport:
-            transport.write_stdin(prompt)
-
-            thread_id: str | None = None
-            for data in transport.receive_messages():
-                logger.trace(
-                    "{client_name}: received raw JSON message={data}",
-                    client_name=type(self).__name__,
-                    data=data,
+        # JSONL includes commentary and item lifecycle events, not just the final answer.
+        # Let Codex identify its final message via the supported output channel instead of
+        # guessing from JSON-looking text or concatenating all assistant messages.
+        with TemporaryDirectory(prefix="vet-codex-") as result_dir:
+            result_path = Path(result_dir) / "final.txt"
+            result_message: AgentResultMessage | None = None
+            with AgentSubprocessCLITransport.build(
+                AgentSubprocessCLITransportOptions(
+                    cmd=[*cmd, "--output-last-message", str(result_path), "-"], cwd=options.cwd
                 )
+            ) as transport:
+                transport.write_stdin(prompt)
 
-                message = parse_codex_event(data, thread_id)
-                if message:
-                    if isinstance(message, AgentSystemMessage):
-                        thread_id = message.session_id
-                        # Store the new session id for subsequent calls to process_query on this client
-                        self._session_id = message.session_id
+                thread_id: str | None = None
+                for data in transport.receive_messages():
+                    logger.trace(
+                        "{client_name}: received raw JSON message={data}",
+                        client_name=type(self).__name__,
+                        data=data,
+                    )
 
-                    yield message
+                    message = parse_codex_event(data, thread_id)
+                    if message:
+                        if isinstance(message, AgentSystemMessage):
+                            thread_id = message.session_id
+                            self._session_id = message.session_id
+                        if isinstance(message, AgentResultMessage):
+                            if message.is_error:
+                                # Preserve the error detail even if the process then exits nonzero.
+                                yield message
+                                raise AgentProcessError(f"Codex returned an error: {message.error}")
+                            if result_message is not None:
+                                raise AgentProcessError("Codex returned multiple completed turns")
+                            result_message = message
+                        else:
+                            yield message
+
+            # Read only after the transport has consumed EOF and checked the process exit.
+            if result_message is None:
+                raise AgentProcessError("Codex exited without a completed turn")
+            try:
+                final_text = result_path.read_text(encoding="utf-8")
+            except (OSError, UnicodeError) as exc:
+                raise AgentProcessError("Codex final response could not be read") from exc
+            if not final_text.strip():
+                raise AgentProcessError("Codex returned an empty final response")
+            yield result_message.model_copy(update={"result": final_text})
 
         logger.trace(
             "{client_name}: finished calling agent with prompt={prompt}",
