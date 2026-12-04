@@ -281,14 +281,14 @@ def test_parse_issues_malformed_response_structure() -> None:
 
     # Test with missing `issues` key
     missing_key_response = json.dumps({"other_key": ["some value", "another value"]})
-    # note that this doesn't log an error; the model validation allows "issues" to be missing, and fills in an empty list
-    issues = _parse_issues(missing_key_response, project_context, ISSUE_CODES_FOR_CORRECTNESS_CHECK)
+    with expect_exact_logged_errors(["Response does not match the expected schema"]):
+        issues = _parse_issues(missing_key_response, project_context, ISSUE_CODES_FOR_CORRECTNESS_CHECK)
     assert len(issues) == 0
 
     # Test with missing everything
     missing_everything_response = json.dumps({})
-    # note that this doesn't log an error; the model validation allows "issues" to be missing, and fills in an empty list
-    issues = _parse_issues(missing_everything_response, project_context, ISSUE_CODES_FOR_CORRECTNESS_CHECK)
+    with expect_exact_logged_errors(["Response does not match the expected schema"]):
+        issues = _parse_issues(missing_everything_response, project_context, ISSUE_CODES_FOR_CORRECTNESS_CHECK)
     assert len(issues) == 0
 
     # Test with non-list `issues` value

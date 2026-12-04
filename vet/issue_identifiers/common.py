@@ -80,7 +80,7 @@ class GeneratedIssueSchema(SerializableModel):
 class GeneratedResponseSchema(SerializableModel):
     """Complete response structure for issue identification."""
 
-    issues: list[GeneratedIssueSchema] = Field(default_factory=list, description="List of identified issues")
+    issues: list[GeneratedIssueSchema] = Field(description="List of identified issues")
 
 
 def generate_issues_from_response_texts(
@@ -90,9 +90,8 @@ def generate_issues_from_response_texts(
     for response_text in response_texts:
         try:
             parsed_data = parse_model_json_response(response_text, GeneratedResponseSchema)
-        except ResponseParsingError:
-            logger.warning(f"Failed to parse response text: {response_text}")
-            continue
+        except ResponseParsingError as exc:
+            raise AgentProcessError("Failed to parse review response; review is incomplete") from exc
 
         for raw_issue in parsed_data.issues:
             yield raw_issue
